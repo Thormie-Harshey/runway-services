@@ -1,4 +1,5 @@
-# CI for Runway services: lint, test, scan code, build, scan image, push to Amazon ECR.
+# CI for Runway services: discover services, lint, test, scan code, build, scan image,
+# push to Amazon ECR, then record the new tag in the dev overlays of runway-platform.
 # Runs on every push to main. Any CRITICAL finding stops the pipeline.
 name: CI
 
@@ -14,6 +15,21 @@ env:
   AWS_REGION: eu-central-1
 
 jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      services: ${{ steps.list.outputs.services }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: List service folders
+        id: list
+        run: |
+          services=$(ls -d services/*/ | xargs -n1 basename | jq -R . | jq -cs .)
+          echo "Found services: $services"
+          echo "services=$services" >> "$GITHUB_OUTPUT"
+
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -33,12 +49,12 @@ jobs:
         run: npm run lint
 
   test:
-    needs: lint
+    needs: [lint, discover]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        service: [gateway, product, order]
+        service: ${{ fromJSON(needs.discover.outputs.services) }}
     defaults:
       run:
         working-directory: services/${{ matrix.service }}
@@ -74,7 +90,7 @@ jobs:
             /src
 
   build-scan-push:
-    needs: scan-code
+    needs: [scan-code, discover]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -82,7 +98,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [gateway, product, order]
+        service: ${{ fromJSON(needs.discover.outputs.services) }}
     steps:
       - name: Check out code
         uses: actions/checkout@v4
@@ -123,6 +139,22 @@ jobs:
       - name: Log in to Amazon ECR
         uses: aws-actions/amazon-ecr-login@v2
 
+      - name: Create the ECR repository if it does not exist
+        env:
+          REPO: runway/${{ matrix.service }}
+        run: |
+          if aws ecr describe-repositories --repository-names "$REPO" >/dev/null 2>&1; then
+            echo "Repository $REPO already exists"
+          else
+            aws ecr create-repository --repository-name "$REPO" \
+              --image-tag-mutability IMMUTABLE \
+              --image-scanning-configuration scanOnPush=true \
+              --tags Key=Project,Value=runway Key=ManagedBy,Value=ci
+            aws ecr put-lifecycle-policy --repository-name "$REPO" \
+              --lifecycle-policy-text '{"rules":[{"rulePriority":1,"description":"Keep the 10 most recent images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},"action":{"type":"expire"}}]}'
+            echo "Created repository $REPO"
+          fi
+
       - name: Push image
         uses: docker/build-push-action@v6
         with:
@@ -133,8 +165,10 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.service }}
 
   update-config:
-    needs: build-scan-push
+    needs: [build-scan-push, discover]
     runs-on: ubuntu-latest
+    env:
+      SERVICES_JSON: ${{ needs.discover.outputs.services }}
     steps:
       - name: Get a short-lived token for the config repo
         id: app-token
@@ -154,10 +188,15 @@ jobs:
       - name: Write the new tag into each dev overlay
         run: |
           TAG="sha-${GITHUB_SHA::7}"
-          for svc in gateway order product; do
-            sed -i "s|newTag: .*|newTag: ${TAG}|" gitops/apps/${svc}/overlays/dev/kustomization.yaml
+          for svc in $(echo "$SERVICES_JSON" | jq -r '.[]'); do
+            overlay="gitops/apps/${svc}/overlays/dev/kustomization.yaml"
+            if [ -f "$overlay" ]; then
+              sed -i "s|newTag: .*|newTag: ${TAG}|" "$overlay"
+              echo "$svc -> $TAG"
+            else
+              echo "::warning::No GitOps folder for $svc yet, skipping"
+            fi
           done
-          grep -r newTag gitops/apps/*/overlays/dev/
 
       - name: Commit and push
         run: |
