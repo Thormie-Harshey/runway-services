@@ -12,7 +12,7 @@ function createApp() {
   });
 
   app.get('/', (req, res) => {
-    res.json({ service: 'payments', message: 'Hello from Runway' });
+    res.json({ service: 'payments', message: 'Payments service v2' });
   });
 
   return app;
